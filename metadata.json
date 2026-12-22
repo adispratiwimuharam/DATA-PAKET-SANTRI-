@@ -1,0 +1,6 @@
+{
+  "name": "SIMPAK",
+  "description": "Sistem Informasi Manajemen Paket Pesantren berbasis Neon PostgreSQL dengan kontrol akses peran dan jejak serah terima.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
