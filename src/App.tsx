@@ -95,8 +95,9 @@ export default function App() {
         storageConfigured: false,
         usingPooledHint: false,
         directConfigured: false,
+        backendUnreachable: true,
         checkedAt: new Date().toISOString(),
-        message: 'Backend SIMPAK tidak dapat dijangkau. Pastikan server Express sedang berjalan.',
+        message: 'Backend API SIMPAK tidak dapat dijangkau (/api/health/db). Jika di-deploy ke Vercel, pastikan vercel.json ikut ter-commit, npm run build berhasil membuat api/index.js, dan redeploy project.',
       });
     } finally {
       setCheckingHealth(false);
@@ -161,7 +162,11 @@ export default function App() {
             SIMPAK
           </div>
           <div className="text-xs text-slate-600 whitespace-nowrap shrink-0">
-            {health?.configured ? 'Menunggu verifikasi skema Neon' : 'Menunggu konfigurasi DATABASE_URL'}
+            {health?.backendUnreachable
+              ? 'Backend API tidak terjangkau'
+              : health?.configured
+              ? 'Menunggu verifikasi skema Neon'
+              : 'Menunggu konfigurasi DATABASE_URL'}
           </div>
         </header>
         <main className="max-w-6xl mx-auto px-4 sm:px-6 py-8 sm:py-10">

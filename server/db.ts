@@ -208,7 +208,14 @@ export async function runSimpakMigration(): Promise<NeonHealthResult> {
     throw err;
   }
 
-  const schemaPath = path.resolve(process.cwd(), 'db/schema.sql');
+  const candidates = [
+    path.resolve(process.cwd(), 'db/schema.sql'),
+    path.resolve(process.cwd(), '../db/schema.sql'),
+  ];
+  const schemaPath = candidates.find((p) => fs.existsSync(p));
+  if (!schemaPath) {
+    throw new Error('File db/schema.sql tidak ditemukan pada bundle server.');
+  }
   const sql = fs.readFileSync(schemaPath, 'utf8');
 
   const client = new pg.Client({

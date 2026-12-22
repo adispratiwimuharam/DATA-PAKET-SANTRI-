@@ -35,6 +35,7 @@ export interface NeonHealthResult {
   storageConfigured: boolean;
   usingPooledHint: boolean;
   directConfigured: boolean;
+  backendUnreachable?: boolean;
   checkedAt: string;
   message: string;
 }

@@ -115,6 +115,8 @@ export function DatabaseGuideView({
 
   const connectionStateLabel = !health
     ? 'Memeriksa status...'
+    : health.backendUnreachable
+    ? 'Backend API tidak terjangkau'
     : !health.configured
     ? 'DATABASE_URL belum diatur'
     : !health.connected
@@ -198,10 +200,16 @@ export function DatabaseGuideView({
         <div className="p-5">
           <p className="text-xs text-slate-500">Konfigurasi Env</p>
           <p className="mt-1.5 text-sm font-semibold text-slate-900">
-            {health?.configured ? 'DATABASE_URL tersedia' : 'DATABASE_URL kosong'}
+            {health?.backendUnreachable
+              ? 'Belum dapat diperiksa'
+              : health?.configured
+              ? 'DATABASE_URL tersedia'
+              : 'DATABASE_URL kosong'}
           </p>
           <p className="mt-1 text-xs text-slate-500">
-            {health?.directConfigured
+            {health?.backendUnreachable
+              ? 'Endpoint /api belum merespons'
+              : health?.directConfigured
               ? 'DATABASE_URL_DIRECT tersedia'
               : 'Direct URL opsional belum diisi'}
           </p>
