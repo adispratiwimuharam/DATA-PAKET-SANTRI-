@@ -26,6 +26,7 @@ export interface AuthUser {
 export interface NeonHealthResult {
   configured: boolean;
   connected: boolean;
+  schemaName: string;
   schemaReady: boolean;
   tablesFound: number;
   tablesExpected: number;

@@ -6,10 +6,12 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   checkNeonHealth,
+  runSimpakMigration,
   query,
   sanitizeDbError,
   withTransaction,
   EXPECTED_TABLES,
+  SIMPAK_SCHEMA,
 } from './server/db.ts';
 import {
   hashPassword,
@@ -99,7 +101,7 @@ function buildPackageScopeClause(
     }
     params.push(user.parentId);
     return `EXISTS (
-      SELECT 1 FROM parent_student_relationships psr
+      SELECT 1 FROM simpak.parent_student_relationships psr
       WHERE psr.parent_id = $${params.length} AND psr.student_id = ${alias}.student_id
     )`;
   }
@@ -107,11 +109,47 @@ function buildPackageScopeClause(
 }
 
 // =============================================================================
-// KESEHATAN KONEKSI NEON & DOKUMENTASI SKEMA
+// KESEHATAN KONEKSI NEON, MIGRASI SCHEMA `simpak` & DOKUMENTASI SKEMA
 // =============================================================================
 app.get('/api/health/db', async (_req: Request, res: Response) => {
   const health = await checkNeonHealth();
   res.json(health);
+});
+
+app.post('/api/database/migrate', async (req: Request, res: Response) => {
+  try {
+    const currentHealth = await checkNeonHealth();
+    if (!currentHealth.configured) {
+      res.status(503).json({
+        error: 'DATABASE_URL belum dikonfigurasi. Tambahkan melalui Secrets terlebih dahulu.',
+      });
+      return;
+    }
+
+    // Jika akun admin sudah ada, migrasi ulang hanya boleh dipicu oleh admin yang sedang masuk
+    if (currentHealth.hasAdmin) {
+      await new Promise<void>((resolve, reject) => {
+        requireAuth(req, res, (err?: unknown) => {
+          if (err) {
+            reject(err);
+            return;
+          }
+          if (req.authUser?.roleCode !== 'admin') {
+            res.status(403).json({ error: 'Hanya Administrator yang dapat menjalankan migrasi ulang.' });
+            reject(new Error('FORBIDDEN'));
+            return;
+          }
+          resolve();
+        });
+      });
+    }
+
+    const updatedHealth = await runSimpakMigration();
+    res.json(updatedHealth);
+  } catch (err) {
+    if (res.headersSent) return;
+    handleRouteError(res, err);
+  }
 });
 
 app.get('/api/database/schema-sql', (_req: Request, res: Response) => {
@@ -123,19 +161,21 @@ app.get('/api/database/schema-sql', (_req: Request, res: Response) => {
   const sql = fs.readFileSync(schemaPath, 'utf8');
   res.json({
     filename: 'db/schema.sql',
+    schemaName: SIMPAK_SCHEMA,
     expectedTables: EXPECTED_TABLES,
     sql,
   });
 });
 
 // =============================================================================
-// AUTENTIKASI BACKEND (NEON POSTGRESQL `users` + `roles`)
+// AUTENTIKASI BACKEND (NEON POSTGRESQL `simpak.users` + `simpak.roles`)
 // =============================================================================
 app.get('/api/auth/setup-status', async (_req: Request, res: Response) => {
   const health = await checkNeonHealth();
   res.json({
     configured: health.configured,
     connected: health.connected,
+    schemaName: health.schemaName,
     schemaReady: health.schemaReady,
     hasAdmin: health.hasAdmin,
     storageConfigured: health.storageConfigured,
@@ -153,11 +193,10 @@ app.post('/api/auth/bootstrap-admin', async (req: Request, res: Response) => {
   try {
     const passwordHash = await hashPassword(parsed.data.password);
     const created = await withTransaction(async (client) => {
-      // Pastikan hanya bisa dijalankan sekali ketika belum ada admin aktif
       const lockRes = await client.query(`
         SELECT COUNT(*)::text AS count
-        FROM users u
-        JOIN roles r ON r.id = u.role_id
+        FROM simpak.users u
+        JOIN simpak.roles r ON r.id = u.role_id
         WHERE r.code = 'admin' AND u.is_active = TRUE;
       `);
       if (Number(lockRes.rows[0]?.count || '0') > 0) {
@@ -167,10 +206,10 @@ app.post('/api/auth/bootstrap-admin', async (req: Request, res: Response) => {
       }
 
       const roleRes = await client.query<{ id: string }>(
-        `SELECT id FROM roles WHERE code = 'admin' LIMIT 1;`
+        `SELECT id FROM simpak.roles WHERE code = 'admin' LIMIT 1;`
       );
       if (!roleRes.rows[0]) {
-        const err = new Error('Peran admin belum tersedia. Pastikan db/schema.sql telah dijalankan.');
+        const err = new Error('Peran admin belum tersedia. Pastikan migrasi schema simpak telah dijalankan.');
         (err as Error & { code?: string }).code = '42P01';
         throw err;
       }
@@ -184,7 +223,7 @@ app.post('/api/auth/bootstrap-admin', async (req: Request, res: Response) => {
         token_version: number;
       }>(
         `
-        INSERT INTO users (role_id, full_name, email, username, phone_number, password_hash)
+        INSERT INTO simpak.users (role_id, full_name, email, username, phone_number, password_hash)
         VALUES ($1, $2, LOWER($3), $4, $5, $6)
         RETURNING id, email, username, full_name, phone_number, token_version;
         `,
@@ -275,11 +314,11 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
         u.phone_number,
         u.token_version,
         u.is_active
-      FROM users u
-      JOIN roles r ON r.id = u.role_id
-      LEFT JOIN dormitories d ON d.id = u.assigned_dormitory_id
-      LEFT JOIN students s ON s.user_id = u.id
-      LEFT JOIN parents p ON p.user_id = u.id
+      FROM simpak.users u
+      JOIN simpak.roles r ON r.id = u.role_id
+      LEFT JOIN simpak.dormitories d ON d.id = u.assigned_dormitory_id
+      LEFT JOIN simpak.students s ON s.user_id = u.id
+      LEFT JOIN simpak.parents p ON p.user_id = u.id
       WHERE LOWER(u.email) = LOWER($1) OR LOWER(u.username) = LOWER($1)
       LIMIT 1;
       `,
@@ -298,7 +337,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       return;
     }
 
-    await query(`UPDATE users SET last_login_at = NOW() WHERE id = $1;`, [row.id]);
+    await query(`UPDATE simpak.users SET last_login_at = NOW() WHERE id = $1;`, [row.id]);
     await logActivity({
       userId: row.id,
       action: 'login',
@@ -333,7 +372,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
 app.post('/api/auth/logout', requireAuth, async (req: Request, res: Response) => {
   try {
     const userId = req.authUser!.id;
-    await query(`UPDATE users SET token_version = token_version + 1 WHERE id = $1;`, [userId]);
+    await query(`UPDATE simpak.users SET token_version = token_version + 1 WHERE id = $1;`, [userId]);
     await logActivity({
       userId,
       action: 'logout',
@@ -353,7 +392,7 @@ app.get('/api/auth/me', requireAuth, (req: Request, res: Response) => {
 });
 
 // =============================================================================
-// DASHBOARD (RINGKASAN REAL-TIME DARI NEON POSTGRESQL)
+// DASHBOARD (RINGKASAN REAL-TIME DARI NEON POSTGRESQL `simpak`)
 // =============================================================================
 app.get('/api/dashboard', requireAuth, async (req: Request, res: Response) => {
   const user = req.authUser!;
@@ -382,7 +421,7 @@ app.get('/api/dashboard', requireAuth, async (req: Request, res: Response) => {
         COUNT(*) FILTER (WHERE p.current_status = 'diserahkan')::text AS diserahkan,
         COUNT(*) FILTER (WHERE p.current_status = 'bermasalah')::text AS bermasalah,
         COUNT(*) FILTER (WHERE p.received_at >= CURRENT_DATE)::text AS today_count
-      FROM packages p
+      FROM simpak.packages p
       ${whereClause};
       `,
       scopeParams
@@ -406,10 +445,10 @@ app.get('/api/dashboard', requireAuth, async (req: Request, res: Response) => {
         s.nis AS student_nis,
         d.name AS dormitory_name,
         r.room_number
-      FROM packages p
-      JOIN students s ON s.id = p.student_id
-      LEFT JOIN dormitories d ON d.id = p.dormitory_id
-      LEFT JOIN rooms r ON r.id = p.room_id
+      FROM simpak.packages p
+      JOIN simpak.students s ON s.id = p.student_id
+      LEFT JOIN simpak.dormitories d ON d.id = p.dormitory_id
+      LEFT JOIN simpak.rooms r ON r.id = p.room_id
       ${recentWhere}
       ORDER BY p.received_at DESC
       LIMIT 8;
@@ -424,9 +463,9 @@ app.get('/api/dashboard', requireAuth, async (req: Request, res: Response) => {
     if (user.roleCode === 'admin' || user.roleCode === 'petugas') {
       const metaRes = await query<{ students: string; dorms: string; pending_wa: string }>(`
         SELECT
-          (SELECT COUNT(*) FROM students WHERE status = 'aktif')::text AS students,
-          (SELECT COUNT(*) FROM dormitories WHERE is_active = TRUE)::text AS dorms,
-          (SELECT COUNT(*) FROM whatsapp_notification_logs WHERE delivery_status = 'antri')::text AS pending_wa;
+          (SELECT COUNT(*) FROM simpak.students WHERE status = 'aktif')::text AS students,
+          (SELECT COUNT(*) FROM simpak.dormitories WHERE is_active = TRUE)::text AS dorms,
+          (SELECT COUNT(*) FROM simpak.whatsapp_notification_logs WHERE delivery_status = 'antri')::text AS pending_wa;
       `);
       studentCount = Number(metaRes.rows[0]?.students || '0');
       dormitoryCount = Number(metaRes.rows[0]?.dorms || '0');
@@ -511,13 +550,13 @@ app.get('/api/packages', requireAuth, async (req: Request, res: Response) => {
         d.name AS dormitory_name,
         r.room_number,
         u.full_name AS received_by_name,
-        (SELECT COUNT(*)::int FROM package_photos pp WHERE pp.package_id = p.id) AS photo_count
-      FROM packages p
-      JOIN students s ON s.id = p.student_id
-      LEFT JOIN school_units su ON su.id = p.school_unit_id
-      LEFT JOIN dormitories d ON d.id = p.dormitory_id
-      LEFT JOIN rooms r ON r.id = p.room_id
-      LEFT JOIN users u ON u.id = p.received_by_user_id
+        (SELECT COUNT(*)::int FROM simpak.package_photos pp WHERE pp.package_id = p.id) AS photo_count
+      FROM simpak.packages p
+      JOIN simpak.students s ON s.id = p.student_id
+      LEFT JOIN simpak.school_units su ON su.id = p.school_unit_id
+      LEFT JOIN simpak.dormitories d ON d.id = p.dormitory_id
+      LEFT JOIN simpak.rooms r ON r.id = p.room_id
+      LEFT JOIN simpak.users u ON u.id = p.received_by_user_id
       ${whereClause}
       ORDER BY p.received_at DESC
       LIMIT 150;
@@ -555,12 +594,12 @@ app.get('/api/packages/:id', requireAuth, async (req: Request, res: Response) =>
         d.name AS dormitory_name,
         r.room_number,
         u.full_name AS received_by_name
-      FROM packages p
-      JOIN students s ON s.id = p.student_id
-      LEFT JOIN school_units su ON su.id = p.school_unit_id
-      LEFT JOIN dormitories d ON d.id = p.dormitory_id
-      LEFT JOIN rooms r ON r.id = p.room_id
-      LEFT JOIN users u ON u.id = p.received_by_user_id
+      FROM simpak.packages p
+      JOIN simpak.students s ON s.id = p.student_id
+      LEFT JOIN simpak.school_units su ON su.id = p.school_unit_id
+      LEFT JOIN simpak.dormitories d ON d.id = p.dormitory_id
+      LEFT JOIN simpak.rooms r ON r.id = p.room_id
+      LEFT JOIN simpak.users u ON u.id = p.received_by_user_id
       WHERE p.id = $1 ${whereClause}
       LIMIT 1;
       `,
@@ -576,8 +615,8 @@ app.get('/api/packages/:id', requireAuth, async (req: Request, res: Response) =>
       query(
         `
         SELECT pp.*, u.full_name AS uploaded_by_name
-        FROM package_photos pp
-        LEFT JOIN users u ON u.id = pp.uploaded_by_user_id
+        FROM simpak.package_photos pp
+        LEFT JOIN simpak.users u ON u.id = pp.uploaded_by_user_id
         WHERE pp.package_id = $1
         ORDER BY pp.created_at DESC;
         `,
@@ -586,8 +625,8 @@ app.get('/api/packages/:id', requireAuth, async (req: Request, res: Response) =>
       query(
         `
         SELECT h.*, u.full_name AS changed_by_name
-        FROM package_status_history h
-        LEFT JOIN users u ON u.id = h.changed_by_user_id
+        FROM simpak.package_status_history h
+        LEFT JOIN simpak.users u ON u.id = h.changed_by_user_id
         WHERE h.package_id = $1
         ORDER BY h.created_at DESC;
         `,
@@ -596,8 +635,8 @@ app.get('/api/packages/:id', requireAuth, async (req: Request, res: Response) =>
       query(
         `
         SELECT ph.*, u.full_name AS handed_over_by_name
-        FROM package_handovers ph
-        LEFT JOIN users u ON u.id = ph.handed_over_by_user_id
+        FROM simpak.package_handovers ph
+        LEFT JOIN simpak.users u ON u.id = ph.handed_over_by_user_id
         WHERE ph.package_id = $1
         LIMIT 1;
         `,
@@ -606,7 +645,7 @@ app.get('/api/packages/:id', requireAuth, async (req: Request, res: Response) =>
       query(
         `
         SELECT id, recipient_phone, event_type, message_body, delivery_status, sent_at, created_at
-        FROM whatsapp_notification_logs
+        FROM simpak.whatsapp_notification_logs
         WHERE package_id = $1
         ORDER BY created_at DESC;
         `,
@@ -643,7 +682,7 @@ app.post('/api/packages', requireAuth, requireRoles('admin', 'petugas'), async (
         dormitory_id: string | null;
         room_id: string | null;
       }>(
-        `SELECT id, full_name, school_unit_id, dormitory_id, room_id FROM students WHERE id = $1 LIMIT 1;`,
+        `SELECT id, full_name, school_unit_id, dormitory_id, room_id FROM simpak.students WHERE id = $1 LIMIT 1;`,
         [parsed.data.studentId]
       );
       const student = studentRes.rows[0];
@@ -656,7 +695,7 @@ app.post('/api/packages', requireAuth, requireRoles('admin', 'petugas'), async (
       const packageCode = generatePackageCode();
       const insertPkg = await client.query(
         `
-        INSERT INTO packages (
+        INSERT INTO simpak.packages (
           package_code, tracking_number, courier_name, sender_name, sender_phone,
           student_id, school_unit_id, dormitory_id, room_id,
           package_type, package_description, weight_kg, storage_location,
@@ -688,7 +727,7 @@ app.post('/api/packages', requireAuth, requireRoles('admin', 'petugas'), async (
 
       await client.query(
         `
-        INSERT INTO package_status_history (package_id, previous_status, new_status, changed_by_user_id, note)
+        INSERT INTO simpak.package_status_history (package_id, previous_status, new_status, changed_by_user_id, note)
         VALUES ($1, NULL, 'diterima_pos', $2, $3);
         `,
         [pkg.id, user.id, 'Paket dicatat pertama kali di pos penerimaan.']
@@ -697,19 +736,18 @@ app.post('/api/packages', requireAuth, requireRoles('admin', 'petugas'), async (
       if (parsed.data.initialPhotoUrl) {
         await client.query(
           `
-          INSERT INTO package_photos (package_id, photo_stage, file_url, uploaded_by_user_id, caption)
+          INSERT INTO simpak.package_photos (package_id, photo_stage, file_url, uploaded_by_user_id, caption)
           VALUES ($1, 'penerimaan', $2, $3, 'Foto penerimaan awal');
           `,
           [pkg.id, parsed.data.initialPhotoUrl, user.id]
         );
       }
 
-      // Antrikan notifikasi WhatsApp jika ada wali kontak utama
       const primaryParentRes = await client.query<{ id: string; phone_whatsapp: string }>(
         `
         SELECT pr.id, pr.phone_whatsapp
-        FROM parent_student_relationships psr
-        JOIN parents pr ON pr.id = psr.parent_id
+        FROM simpak.parent_student_relationships psr
+        JOIN simpak.parents pr ON pr.id = psr.parent_id
         WHERE psr.student_id = $1
         ORDER BY psr.is_primary_contact DESC, psr.created_at ASC
         LIMIT 1;
@@ -721,7 +759,7 @@ app.post('/api/packages', requireAuth, requireRoles('admin', 'petugas'), async (
         const msg = `SIMPAK: Paket ${packageCode} dari ${parsed.data.courierName} untuk ananda ${student.full_name} telah diterima di pos paket.`;
         await client.query(
           `
-          INSERT INTO whatsapp_notification_logs (
+          INSERT INTO simpak.whatsapp_notification_logs (
             package_id, parent_id, student_id, recipient_phone, event_type, message_body, delivery_status, created_by_user_id
           )
           VALUES ($1, $2, $3, $4, 'paket_diterima', $5, 'antri', $6);
@@ -768,7 +806,7 @@ app.patch('/api/packages/:id/status', requireAuth, requireRoles('admin', 'petuga
         package_code: string;
         current_status: string;
         dormitory_id: string | null;
-      }>(`SELECT id, package_code, current_status, dormitory_id FROM packages WHERE id = $1 LIMIT 1;`, [idParsed.data]);
+      }>(`SELECT id, package_code, current_status, dormitory_id FROM simpak.packages WHERE id = $1 LIMIT 1;`, [idParsed.data]);
       const existing = existingRes.rows[0];
       if (!existing) {
         const err = new Error('NOT_FOUND');
@@ -783,7 +821,7 @@ app.patch('/api/packages/:id/status', requireAuth, requireRoles('admin', 'petuga
 
       const updRes = await client.query(
         `
-        UPDATE packages
+        UPDATE simpak.packages
         SET
           current_status = $2,
           storage_location = COALESCE($3, storage_location),
@@ -796,7 +834,7 @@ app.patch('/api/packages/:id/status', requireAuth, requireRoles('admin', 'petuga
 
       await client.query(
         `
-        INSERT INTO package_status_history (package_id, previous_status, new_status, changed_by_user_id, note)
+        INSERT INTO simpak.package_status_history (package_id, previous_status, new_status, changed_by_user_id, note)
         VALUES ($1, $2, $3, $4, $5);
         `,
         [
@@ -847,7 +885,7 @@ app.post('/api/packages/:id/photos', requireAuth, requireRoles('admin', 'petugas
   try {
     if (user.roleCode === 'musyrif') {
       const checkRes = await query<{ dormitory_id: string | null }>(
-        `SELECT dormitory_id FROM packages WHERE id = $1 LIMIT 1;`,
+        `SELECT dormitory_id FROM simpak.packages WHERE id = $1 LIMIT 1;`,
         [idParsed.data]
       );
       if (!checkRes.rows[0] || checkRes.rows[0].dormitory_id !== user.assignedDormitoryId) {
@@ -858,7 +896,7 @@ app.post('/api/packages/:id/photos', requireAuth, requireRoles('admin', 'petugas
 
     const insertRes = await query(
       `
-      INSERT INTO package_photos (package_id, photo_stage, file_url, storage_key, mime_type, file_size_bytes, uploaded_by_user_id, caption)
+      INSERT INTO simpak.package_photos (package_id, photo_stage, file_url, storage_key, mime_type, file_size_bytes, uploaded_by_user_id, caption)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
       RETURNING *;
       `,
@@ -906,7 +944,7 @@ app.post('/api/packages/:id/handover', requireAuth, requireRoles('admin', 'petug
         student_id: string;
         dormitory_id: string | null;
         current_status: string;
-      }>(`SELECT id, package_code, student_id, dormitory_id, current_status FROM packages WHERE id = $1 LIMIT 1;`, [idParsed.data]);
+      }>(`SELECT id, package_code, student_id, dormitory_id, current_status FROM simpak.packages WHERE id = $1 LIMIT 1;`, [idParsed.data]);
       const pkg = pkgRes.rows[0];
       if (!pkg) {
         const err = new Error('NOT_FOUND');
@@ -921,7 +959,7 @@ app.post('/api/packages/:id/handover', requireAuth, requireRoles('admin', 'petug
 
       const handoverRes = await client.query(
         `
-        INSERT INTO package_handovers (
+        INSERT INTO simpak.package_handovers (
           package_id, handed_over_by_user_id, recipient_name, recipient_relationship,
           verification_method, proof_photo_url, notes
         )
@@ -940,13 +978,13 @@ app.post('/api/packages/:id/handover', requireAuth, requireRoles('admin', 'petug
       );
 
       await client.query(
-        `UPDATE packages SET current_status = 'diserahkan', delivered_at = NOW() WHERE id = $1;`,
+        `UPDATE simpak.packages SET current_status = 'diserahkan', delivered_at = NOW() WHERE id = $1;`,
         [pkg.id]
       );
 
       await client.query(
         `
-        INSERT INTO package_status_history (package_id, previous_status, new_status, changed_by_user_id, note)
+        INSERT INTO simpak.package_status_history (package_id, previous_status, new_status, changed_by_user_id, note)
         VALUES ($1, $2, 'diserahkan', $3, $4);
         `,
         [
@@ -990,18 +1028,18 @@ app.post('/api/packages/:id/handover', requireAuth, requireRoles('admin', 'petug
 app.get('/api/master/overview', requireAuth, requireRoles('admin', 'petugas', 'musyrif'), async (_req: Request, res: Response) => {
   try {
     const [unitsRes, classesRes, dormsRes, roomsRes] = await Promise.all([
-      query(`SELECT * FROM school_units ORDER BY name ASC;`),
+      query(`SELECT * FROM simpak.school_units ORDER BY name ASC;`),
       query(`
         SELECT c.*, su.name AS school_unit_name
-        FROM classes c
-        JOIN school_units su ON su.id = c.school_unit_id
+        FROM simpak.classes c
+        JOIN simpak.school_units su ON su.id = c.school_unit_id
         ORDER BY su.name ASC, c.name ASC;
       `),
-      query(`SELECT * FROM dormitories ORDER BY name ASC;`),
+      query(`SELECT * FROM simpak.dormitories ORDER BY name ASC;`),
       query(`
         SELECT r.*, d.name AS dormitory_name
-        FROM rooms r
-        JOIN dormitories d ON d.id = r.dormitory_id
+        FROM simpak.rooms r
+        JOIN simpak.dormitories d ON d.id = r.dormitory_id
         ORDER BY d.name ASC, r.room_number ASC;
       `),
     ]);
@@ -1025,7 +1063,7 @@ app.post('/api/master/units', requireAuth, requireRoles('admin'), async (req: Re
   }
   try {
     const result = await query(
-      `INSERT INTO school_units (code, name, description) VALUES ($1, $2, $3) RETURNING *;`,
+      `INSERT INTO simpak.school_units (code, name, description) VALUES ($1, $2, $3) RETURNING *;`,
       [parsed.data.code.toUpperCase(), parsed.data.name, parsed.data.description || null]
     );
     await logActivity({
@@ -1050,7 +1088,7 @@ app.post('/api/master/classes', requireAuth, requireRoles('admin'), async (req: 
   }
   try {
     const result = await query(
-      `INSERT INTO classes (school_unit_id, name, grade_level, academic_year) VALUES ($1, $2, $3, $4) RETURNING *;`,
+      `INSERT INTO simpak.classes (school_unit_id, name, grade_level, academic_year) VALUES ($1, $2, $3, $4) RETURNING *;`,
       [parsed.data.schoolUnitId, parsed.data.name, parsed.data.gradeLevel || null, parsed.data.academicYear || null]
     );
     res.status(201).json({ class: result.rows[0] });
@@ -1067,7 +1105,7 @@ app.post('/api/master/dormitories', requireAuth, requireRoles('admin'), async (r
   }
   try {
     const result = await query(
-      `INSERT INTO dormitories (code, name, gender_zone, capacity) VALUES ($1, $2, $3, $4) RETURNING *;`,
+      `INSERT INTO simpak.dormitories (code, name, gender_zone, capacity) VALUES ($1, $2, $3, $4) RETURNING *;`,
       [parsed.data.code.toUpperCase(), parsed.data.name, parsed.data.genderZone, parsed.data.capacity ?? null]
     );
     await logActivity({
@@ -1092,7 +1130,7 @@ app.post('/api/master/rooms', requireAuth, requireRoles('admin'), async (req: Re
   }
   try {
     const result = await query(
-      `INSERT INTO rooms (dormitory_id, room_number, floor_number, capacity) VALUES ($1, $2, $3, $4) RETURNING *;`,
+      `INSERT INTO simpak.rooms (dormitory_id, room_number, floor_number, capacity) VALUES ($1, $2, $3, $4) RETURNING *;`,
       [parsed.data.dormitoryId, parsed.data.roomNumber, parsed.data.floorNumber ?? null, parsed.data.capacity ?? null]
     );
     res.status(201).json({ room: result.rows[0] });
@@ -1135,12 +1173,12 @@ app.get('/api/students', requireAuth, requireRoles('admin', 'petugas', 'musyrif'
         c.name AS class_name,
         d.name AS dormitory_name,
         r.room_number,
-        (SELECT COUNT(*)::int FROM packages p WHERE p.student_id = s.id) AS package_count
-      FROM students s
-      LEFT JOIN school_units su ON su.id = s.school_unit_id
-      LEFT JOIN classes c ON c.id = s.class_id
-      LEFT JOIN dormitories d ON d.id = s.dormitory_id
-      LEFT JOIN rooms r ON r.id = s.room_id
+        (SELECT COUNT(*)::int FROM simpak.packages p WHERE p.student_id = s.id) AS package_count
+      FROM simpak.students s
+      LEFT JOIN simpak.school_units su ON su.id = s.school_unit_id
+      LEFT JOIN simpak.classes c ON c.id = s.class_id
+      LEFT JOIN simpak.dormitories d ON d.id = s.dormitory_id
+      LEFT JOIN simpak.rooms r ON r.id = s.room_id
       ${whereClause}
       ORDER BY s.full_name ASC
       LIMIT 200;
@@ -1163,7 +1201,7 @@ app.post('/api/students', requireAuth, requireRoles('admin', 'petugas'), async (
   try {
     const result = await query(
       `
-      INSERT INTO students (
+      INSERT INTO simpak.students (
         nis, full_name, gender, school_unit_id, class_id, dormitory_id, room_id, phone_number, user_id
       )
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
@@ -1201,11 +1239,11 @@ app.post('/api/students', requireAuth, requireRoles('admin', 'petugas'), async (
 app.get('/api/parents', requireAuth, requireRoles('admin', 'petugas'), async (_req: Request, res: Response) => {
   try {
     const [parentsRes, relsRes] = await Promise.all([
-      query(`SELECT * FROM parents ORDER BY full_name ASC LIMIT 200;`),
+      query(`SELECT * FROM simpak.parents ORDER BY full_name ASC LIMIT 200;`),
       query(`
         SELECT psr.*, s.full_name AS student_name, s.nis AS student_nis
-        FROM parent_student_relationships psr
-        JOIN students s ON s.id = psr.student_id
+        FROM simpak.parent_student_relationships psr
+        JOIN simpak.students s ON s.id = psr.student_id
         ORDER BY psr.created_at DESC;
       `),
     ]);
@@ -1236,7 +1274,7 @@ app.post('/api/parents', requireAuth, requireRoles('admin', 'petugas'), async (r
   }
   try {
     const result = await query(
-      `INSERT INTO parents (full_name, phone_whatsapp, email, address, user_id) VALUES ($1,$2,$3,$4,$5) RETURNING *;`,
+      `INSERT INTO simpak.parents (full_name, phone_whatsapp, email, address, user_id) VALUES ($1,$2,$3,$4,$5) RETURNING *;`,
       [
         parsed.data.fullName,
         parsed.data.phoneWhatsapp,
@@ -1269,7 +1307,7 @@ app.post('/api/parents/:id/link-student', requireAuth, requireRoles('admin', 'pe
   try {
     const result = await query(
       `
-      INSERT INTO parent_student_relationships (parent_id, student_id, relationship_type, is_primary_contact)
+      INSERT INTO simpak.parent_student_relationships (parent_id, student_id, relationship_type, is_primary_contact)
       VALUES ($1, $2, $3, $4)
       RETURNING *;
       `,
@@ -1286,7 +1324,7 @@ app.post('/api/parents/:id/link-student', requireAuth, requireRoles('admin', 'pe
 // =============================================================================
 app.get('/api/roles', requireAuth, requireRoles('admin', 'petugas'), async (_req: Request, res: Response) => {
   try {
-    const result = await query(`SELECT id, code, name, description FROM roles ORDER BY name ASC;`);
+    const result = await query(`SELECT id, code, name, description FROM simpak.roles ORDER BY name ASC;`);
     res.json({ roles: result.rows });
   } catch (err) {
     handleRouteError(res, err);
@@ -1309,9 +1347,9 @@ app.get('/api/users', requireAuth, requireRoles('admin'), async (_req: Request, 
         r.code AS role_code,
         r.name AS role_name,
         d.name AS assigned_dormitory_name
-      FROM users u
-      JOIN roles r ON r.id = u.role_id
-      LEFT JOIN dormitories d ON d.id = u.assigned_dormitory_id
+      FROM simpak.users u
+      JOIN simpak.roles r ON r.id = u.role_id
+      LEFT JOIN simpak.dormitories d ON d.id = u.assigned_dormitory_id
       ORDER BY u.created_at DESC;
     `);
     res.json({ users: result.rows });
@@ -1327,7 +1365,7 @@ app.post('/api/users', requireAuth, requireRoles('admin'), async (req: Request, 
     return;
   }
   try {
-    const roleRes = await query<{ id: string }>(`SELECT id FROM roles WHERE code = $1 LIMIT 1;`, [parsed.data.roleCode]);
+    const roleRes = await query<{ id: string }>(`SELECT id FROM simpak.roles WHERE code = $1 LIMIT 1;`, [parsed.data.roleCode]);
     if (!roleRes.rows[0]) {
       res.status(400).json({ error: 'Peran tidak ditemukan.' });
       return;
@@ -1335,7 +1373,7 @@ app.post('/api/users', requireAuth, requireRoles('admin'), async (req: Request, 
     const passwordHash = await hashPassword(parsed.data.password);
     const result = await query(
       `
-      INSERT INTO users (role_id, assigned_dormitory_id, full_name, email, username, phone_number, password_hash)
+      INSERT INTO simpak.users (role_id, assigned_dormitory_id, full_name, email, username, phone_number, password_hash)
       VALUES ($1, $2, $3, LOWER($4), $5, $6, $7)
       RETURNING id, full_name, email, username, phone_number, is_active, assigned_dormitory_id, created_at;
       `,
@@ -1374,14 +1412,14 @@ app.patch('/api/users/:id', requireAuth, requireRoles('admin'), async (req: Requ
   try {
     let roleId: string | null = null;
     if (bodyParsed.data.roleCode) {
-      const r = await query<{ id: string }>(`SELECT id FROM roles WHERE code = $1 LIMIT 1;`, [bodyParsed.data.roleCode]);
+      const r = await query<{ id: string }>(`SELECT id FROM simpak.roles WHERE code = $1 LIMIT 1;`, [bodyParsed.data.roleCode]);
       roleId = r.rows[0]?.id ?? null;
     }
     const newHash = bodyParsed.data.newPassword ? await hashPassword(bodyParsed.data.newPassword) : null;
 
     const result = await query(
       `
-      UPDATE users
+      UPDATE simpak.users
       SET
         full_name = COALESCE($2, full_name),
         phone_number = COALESCE($3, phone_number),
@@ -1433,10 +1471,10 @@ app.get('/api/notifications/whatsapp', requireAuth, requireRoles('admin', 'petug
         p.package_code,
         s.full_name AS student_name,
         pr.full_name AS parent_name
-      FROM whatsapp_notification_logs w
-      LEFT JOIN packages p ON p.id = w.package_id
-      LEFT JOIN students s ON s.id = w.student_id
-      LEFT JOIN parents pr ON pr.id = w.parent_id
+      FROM simpak.whatsapp_notification_logs w
+      LEFT JOIN simpak.packages p ON p.id = w.package_id
+      LEFT JOIN simpak.students s ON s.id = w.student_id
+      LEFT JOIN simpak.parents pr ON pr.id = w.parent_id
       ORDER BY w.created_at DESC
       LIMIT 150;
     `);
@@ -1455,7 +1493,7 @@ app.post('/api/notifications/whatsapp', requireAuth, requireRoles('admin', 'petu
   try {
     const result = await query(
       `
-      INSERT INTO whatsapp_notification_logs (
+      INSERT INTO simpak.whatsapp_notification_logs (
         package_id, parent_id, student_id, recipient_phone, event_type, message_body, delivery_status, created_by_user_id
       )
       VALUES ($1, $2, $3, $4, $5, $6, 'antri', $7)
@@ -1492,8 +1530,8 @@ app.get('/api/activity-logs', requireAuth, requireRoles('admin'), async (_req: R
         a.*,
         u.full_name AS user_name,
         u.email AS user_email
-      FROM activity_logs a
-      LEFT JOIN users u ON u.id = a.user_id
+      FROM simpak.activity_logs a
+      LEFT JOIN simpak.users u ON u.id = a.user_id
       ORDER BY a.created_at DESC
       LIMIT 200;
     `);
@@ -1503,14 +1541,10 @@ app.get('/api/activity-logs', requireAuth, requireRoles('admin'), async (_req: R
   }
 });
 
-// Respons 404 JSON untuk route /api yang tidak ada
 app.use('/api', (_req: Request, res: Response) => {
   res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
 });
 
-// =============================================================================
-// VITE MIDDLEWARE (DEV) ATAU STATIC DIST (PROD)
-// =============================================================================
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

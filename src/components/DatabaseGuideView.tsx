@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, Copy, Download, RefreshCw, Database, ExternalLink } from 'lucide-react';
+import { Check, Copy, Download, RefreshCw, Database, ExternalLink, Play } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
 import { SCHEMA_TABLE_DOCS, formatDateTime, type NeonHealthResult } from '../lib/types.ts';
 
@@ -7,6 +7,7 @@ interface DatabaseGuideViewProps {
   health: NeonHealthResult | null;
   checking: boolean;
   onRecheck: () => void;
+  onMigrated?: (updatedHealth: NeonHealthResult) => void;
   compactHeader?: boolean;
 }
 
@@ -23,11 +24,14 @@ export function DatabaseGuideView({
   health,
   checking,
   onRecheck,
+  onMigrated,
   compactHeader = false,
 }: DatabaseGuideViewProps) {
   const [schemaSql, setSchemaSql] = useState<string>('');
   const [sqlLoading, setSqlLoading] = useState<boolean>(true);
   const [sqlError, setSqlError] = useState<string | null>(null);
+  const [migrating, setMigrating] = useState<boolean>(false);
+  const [migrateFeedback, setMigrateFeedback] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
   const [activeGroup, setActiveGroup] = useState<string>('Semua');
   const [selectedTab, setSelectedTab] = useState<'panduan' | 'tabel' | 'sql'>('panduan');
@@ -55,6 +59,32 @@ export function DatabaseGuideView({
     };
   }, []);
 
+  const handleRunMigration = async () => {
+    setMigrating(true);
+    setMigrateFeedback(null);
+    try {
+      const updated = await apiRequest<NeonHealthResult>('/api/database/migrate', {
+        method: 'POST',
+      });
+      setMigrateFeedback({
+        type: 'ok',
+        text: `Migrasi berhasil: ${updated.tablesFound}/${updated.tablesExpected} tabel tersedia pada schema "${updated.schemaName}".`,
+      });
+      if (onMigrated) {
+        onMigrated(updated);
+      } else {
+        onRecheck();
+      }
+    } catch (err) {
+      setMigrateFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Migrasi schema simpak gagal dijalankan.',
+      });
+    } finally {
+      setMigrating(false);
+    }
+  };
+
   const handleCopySql = async () => {
     if (!schemaSql) return;
     await navigator.clipboard.writeText(schemaSql);
@@ -81,6 +111,8 @@ export function DatabaseGuideView({
       ? SCHEMA_TABLE_DOCS
       : SCHEMA_TABLE_DOCS.filter((t) => t.group === activeGroup);
 
+  const schemaName = health?.schemaName || 'simpak';
+
   const connectionStateLabel = !health
     ? 'Memeriksa status...'
     : !health.configured
@@ -105,28 +137,45 @@ export function DatabaseGuideView({
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-slate-200 pb-6">
           <div className="max-w-2xl">
             <p className="text-xs font-medium text-emerald-800 tracking-wide">
-              Basis Data Utama · Neon PostgreSQL
+              Basis Data Utama · Neon PostgreSQL · Schema {schemaName}
             </p>
             <h1 className="mt-1.5 text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900">
               Koneksi Neon Console & Struktur Tabel
             </h1>
             <p className="mt-2 text-sm text-slate-600 leading-relaxed">
-              SIMPAK dirancang menggunakan Neon PostgreSQL sebagai satu-satunya database utama tanpa Firebase, Supabase, atau penyimpanan lokal sebagai pengganti database.
+              Seluruh 15 tabel SIMPAK disimpan terpisah di dalam schema khusus <code className="font-mono text-slate-800">{schemaName}</code> agar aman dan tidak mengganggu tabel aplikasi lain di schema <code className="font-mono text-slate-800">public</code>.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onRecheck}
-            disabled={checking}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-emerald-900 rounded-md hover:bg-emerald-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <RefreshCw className={`w-4 h-4 ${checking ? 'animate-spin' : ''}`} />
-            {checking ? 'Menguji Koneksi...' : 'Uji Koneksi Neon'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {health?.connected && !health.schemaReady && (
+              <button
+                type="button"
+                onClick={handleRunMigration}
+                disabled={migrating}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-emerald-900 rounded-md hover:bg-emerald-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Play className="w-4 h-4" />
+                {migrating ? 'Menjalankan Migrasi...' : 'Jalankan Migrasi Sekarang'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onRecheck}
+              disabled={checking}
+              className={`inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-md disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                health?.connected && !health.schemaReady
+                  ? 'text-slate-800 bg-white border border-slate-300 hover:bg-slate-50'
+                  : 'text-white bg-emerald-900 hover:bg-emerald-800'
+              }`}
+            >
+              <RefreshCw className={`w-4 h-4 ${checking ? 'animate-spin' : ''}`} />
+              {checking ? 'Menguji Koneksi...' : 'Uji Koneksi Neon'}
+            </button>
+          </div>
         </div>
       )}
 
-      {/* Ringkasan Status Pemeriksaan Koneksi (Flat Hairline Grid) */}
+      {/* Ringkasan Status Pemeriksaan Koneksi */}
       <div className="bg-white border border-slate-200 rounded-md grid grid-cols-1 md:grid-cols-4 divide-y md:divide-y-0 md:divide-x divide-slate-200">
         <div className="p-5">
           <p className="text-xs text-slate-500">Status Koneksi</p>
@@ -142,8 +191,8 @@ export function DatabaseGuideView({
           <p className="mt-1.5 text-xl font-semibold text-slate-900 font-mono tabular-nums">
             {health ? `${health.tablesFound} / ${health.tablesExpected}` : '0 / 15'}
           </p>
-          <p className="mt-1 text-xs text-slate-500">
-            Skema relasional publik
+          <p className="mt-1 text-xs text-slate-500 font-mono">
+            Schema: {schemaName}
           </p>
         </div>
         <div className="p-5">
@@ -168,7 +217,19 @@ export function DatabaseGuideView({
         </div>
       </div>
 
-      {/* Pesan Jujur Hasil Uji Backend */}
+      {/* Feedback Migrasi atau Pesan Koneksi */}
+      {migrateFeedback && (
+        <div
+          className={`px-5 py-4 rounded-md border text-sm ${
+            migrateFeedback.type === 'ok'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-red-50 border-red-200 text-red-800'
+          }`}
+        >
+          {migrateFeedback.text}
+        </div>
+      )}
+
       {health && (
         <div className="bg-white border border-slate-200 rounded-md px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-3">
@@ -231,23 +292,23 @@ export function DatabaseGuideView({
           {[
             {
               step: '01',
-              title: 'Buat Project di Neon Console',
-              body: 'Masuk ke console.neon.tech, buat project PostgreSQL baru (pilih region terdekat seperti Singapore ap-southeast-1). Neon akan menyediakan dua jenis connection string: Pooled (dengan akhiran -pooler) untuk aplikasi dan Direct untuk migrasi DDL.',
+              title: 'Isolasi Aman pada Schema Khusus simpak',
+              body: 'SIMPAK membuat seluruh 15 tabel di dalam schema PostgreSQL bernama "simpak". Tabel aplikasi lain yang sudah ada di schema "public" pada project Neon Anda tetap aman dan tidak tersentuh.',
             },
             {
               step: '02',
-              title: 'Simpan DATABASE_URL secara Aman',
-              body: 'Tambahkan environment variable DATABASE_URL (isi dengan Pooled connection string) dan opsional DATABASE_URL_DIRECT (Direct connection string) melalui panel Secrets / Environment Variables. Jangan pernah menuliskan password database di dalam kode atau browser.',
+              title: 'Konfigurasi DATABASE_URL di Secrets',
+              body: 'Gunakan Pooled connection string (dengan akhiran -pooler) pada environment variable DATABASE_URL, dan Direct connection string pada DATABASE_URL_DIRECT untuk migrasi DDL.',
             },
             {
               step: '03',
-              title: 'Jalankan db/schema.sql di Neon SQL Editor',
-              body: 'Buka tab "File db/schema.sql" di halaman ini, salin seluruh skrip SQL, lalu tempel dan jalankan di menu SQL Editor pada Neon Console (atau jalankan perintah npm run db:migrate). Seluruh 15 tabel, foreign key, UUID, index, trigger updated_at, dan 5 peran RBAC akan terbentuk.',
+              title: 'Jalankan Migrasi Tabel (Satu Klik atau SQL Editor)',
+              body: 'Klik tombol "Jalankan Migrasi Sekarang" di atas, atau salin isi tab "File db/schema.sql" ke menu SQL Editor di Neon Console. Untuk memeriksa hasilnya di Neon Console, buka menu Tables lalu pilih schema "simpak".',
             },
             {
               step: '04',
-              title: 'Uji Koneksi & Buat Akun Admin Pertama',
-              body: 'Klik tombol "Uji Koneksi Neon". Setelah status menunjukkan "Terhubung & siap digunakan" dengan 15/15 tabel, SIMPAK akan membuka formulir pembuatan akun Administrator pertama yang disimpan dengan hash password scrypt di tabel users.',
+              title: 'Buat Akun Administrator Pertama',
+              body: 'Begitu 15/15 tabel tersedia di schema simpak, aplikasi langsung membuka formulir pembuatan akun Administrator pertama yang disimpan dengan hash password scrypt di tabel simpak.users.',
             },
           ].map((item) => (
             <div key={item.step} className="p-6 flex flex-col sm:flex-row gap-4 sm:gap-8">
@@ -261,7 +322,7 @@ export function DatabaseGuideView({
             </div>
           ))}
           <div className="p-5 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
-            <span>Dokumentasi lengkap relasi tabel juga tersedia di file <code className="font-mono text-slate-800">db/DATABASE_DOCS.md</code>.</span>
+            <span>Dokumentasi lengkap tersedia di <code className="font-mono text-slate-800">db/DATABASE_DOCS.md</code>.</span>
             <a
               href="https://console.neon.tech"
               target="_blank"
@@ -311,7 +372,7 @@ export function DatabaseGuideView({
                     <tr key={tbl.name} className="hover:bg-slate-50/80 align-top">
                       <td className="py-3.5 px-4">
                         <div className="font-mono text-xs font-semibold text-slate-900">
-                          {tbl.name}
+                          {schemaName}.{tbl.name}
                         </div>
                         <div className="mt-1 text-xs text-slate-500 font-mono">
                           PK: {tbl.primaryKey}
@@ -357,7 +418,7 @@ export function DatabaseGuideView({
         <div className="bg-white border border-slate-200 rounded-md overflow-hidden">
           <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs text-slate-700 font-mono">
-              db/schema.sql · 15 tabel relasional PostgreSQL
+              db/schema.sql · schema {schemaName} (15 tabel)
             </div>
             <div className="flex items-center gap-2">
               <button

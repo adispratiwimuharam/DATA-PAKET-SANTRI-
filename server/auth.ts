@@ -166,11 +166,11 @@ export async function loadAuthUserById(userId: string): Promise<(AuthUser & { to
       u.phone_number,
       u.token_version,
       u.is_active
-    FROM users u
-    JOIN roles r ON r.id = u.role_id
-    LEFT JOIN dormitories d ON d.id = u.assigned_dormitory_id
-    LEFT JOIN students s ON s.user_id = u.id
-    LEFT JOIN parents p ON p.user_id = u.id
+    FROM simpak.users u
+    JOIN simpak.roles r ON r.id = u.role_id
+    LEFT JOIN simpak.dormitories d ON d.id = u.assigned_dormitory_id
+    LEFT JOIN simpak.students s ON s.user_id = u.id
+    LEFT JOIN simpak.parents p ON p.user_id = u.id
     WHERE u.id = $1
     LIMIT 1;
     `,

@@ -1,6 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import pg from 'pg';
 
 const { Pool } = pg;
+
+export const SIMPAK_SCHEMA = 'simpak';
 
 export const EXPECTED_TABLES = [
   'roles',
@@ -95,6 +99,7 @@ export async function withTransaction<T>(
 export interface NeonHealthResult {
   configured: boolean;
   connected: boolean;
+  schemaName: string;
   schemaReady: boolean;
   tablesFound: number;
   tablesExpected: number;
@@ -119,6 +124,7 @@ export async function checkNeonHealth(): Promise<NeonHealthResult> {
     return {
       configured: false,
       connected: false,
+      schemaName: SIMPAK_SCHEMA,
       schemaReady: false,
       tablesFound: 0,
       tablesExpected: EXPECTED_TABLES.length,
@@ -133,11 +139,14 @@ export async function checkNeonHealth(): Promise<NeonHealthResult> {
   }
 
   try {
-    const res = await query<{ table_name: string }>(`
+    const res = await query<{ table_name: string }>(
+      `
       SELECT table_name
       FROM information_schema.tables
-      WHERE table_schema = 'public';
-    `);
+      WHERE table_schema = $1;
+      `,
+      [SIMPAK_SCHEMA]
+    );
     const foundSet = new Set(res.rows.map((r) => r.table_name));
     const missingTables = EXPECTED_TABLES.filter((t) => !foundSet.has(t));
     const schemaReady = missingTables.length === 0;
@@ -146,8 +155,8 @@ export async function checkNeonHealth(): Promise<NeonHealthResult> {
     if (schemaReady) {
       const adminRes = await query<{ count: string }>(`
         SELECT COUNT(*)::text AS count
-        FROM users u
-        JOIN roles r ON r.id = u.role_id
+        FROM simpak.users u
+        JOIN simpak.roles r ON r.id = u.role_id
         WHERE r.code = 'admin' AND u.is_active = TRUE;
       `);
       hasAdmin = Number(adminRes.rows[0]?.count || '0') > 0;
@@ -156,6 +165,7 @@ export async function checkNeonHealth(): Promise<NeonHealthResult> {
     return {
       configured: true,
       connected: true,
+      schemaName: SIMPAK_SCHEMA,
       schemaReady,
       tablesFound: EXPECTED_TABLES.length - missingTables.length,
       tablesExpected: EXPECTED_TABLES.length,
@@ -167,14 +177,15 @@ export async function checkNeonHealth(): Promise<NeonHealthResult> {
       checkedAt,
       message: schemaReady
         ? hasAdmin
-          ? 'Terhubung ke Neon PostgreSQL dan seluruh 15 tabel siap digunakan.'
-          : 'Terhubung ke Neon PostgreSQL dan seluruh 15 tabel siap. Buat akun Administrator pertama untuk mulai menggunakan SIMPAK.'
-        : `Terhubung ke Neon PostgreSQL, tetapi masih ada ${missingTables.length} tabel yang belum dibuat. Jalankan db/schema.sql di Neon Console SQL Editor atau npm run db:migrate.`,
+          ? 'Terhubung ke Neon PostgreSQL (schema simpak) dan seluruh 15 tabel siap digunakan.'
+          : 'Terhubung ke Neon PostgreSQL (schema simpak) dan seluruh 15 tabel siap. Buat akun Administrator pertama untuk mulai menggunakan SIMPAK.'
+        : `Terhubung ke Neon PostgreSQL, tetapi ${missingTables.length} tabel SIMPAK belum dibuat di schema "${SIMPAK_SCHEMA}". Klik "Jalankan Migrasi Sekarang" untuk membuat seluruh tabel dengan aman tanpa mengganggu schema public.`,
     };
   } catch {
     return {
       configured: true,
       connected: false,
+      schemaName: SIMPAK_SCHEMA,
       schemaReady: false,
       tablesFound: 0,
       tablesExpected: EXPECTED_TABLES.length,
@@ -187,6 +198,38 @@ export async function checkNeonHealth(): Promise<NeonHealthResult> {
       message: 'Gagal terhubung ke Neon PostgreSQL. Periksa kembali nilai DATABASE_URL, status project di Neon Console, dan pengaturan SSL.',
     };
   }
+}
+
+export async function runSimpakMigration(): Promise<NeonHealthResult> {
+  const migrationUrl = (process.env.DATABASE_URL_DIRECT || process.env.DATABASE_URL || '').trim();
+  if (!migrationUrl) {
+    const err = new Error('DATABASE_URL belum dikonfigurasi.');
+    (err as Error & { code?: string }).code = 'DB_NOT_CONFIGURED';
+    throw err;
+  }
+
+  const schemaPath = path.resolve(process.cwd(), 'db/schema.sql');
+  const sql = fs.readFileSync(schemaPath, 'utf8');
+
+  const client = new pg.Client({
+    connectionString: migrationUrl,
+    ssl: { rejectUnauthorized: false },
+    connectionTimeoutMillis: 15000,
+  });
+
+  try {
+    await client.connect();
+    await client.query('BEGIN');
+    await client.query(sql);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await client.end().catch(() => {});
+  }
+
+  return checkNeonHealth();
 }
 
 export function sanitizeDbError(error: unknown): { status: number; message: string } {
@@ -212,7 +255,7 @@ export function sanitizeDbError(error: unknown): { status: number; message: stri
   if (err?.code === '42P01') {
     return {
       status: 503,
-      message: 'Tabel database belum tersedia di Neon PostgreSQL. Jalankan migrasi db/schema.sql terlebih dahulu.',
+      message: 'Tabel database belum tersedia di schema simpak. Jalankan migrasi db/schema.sql terlebih dahulu.',
     };
   }
   return {

@@ -86,6 +86,7 @@ export default function App() {
       setHealth({
         configured: false,
         connected: false,
+        schemaName: 'simpak',
         schemaReady: false,
         tablesFound: 0,
         tablesExpected: 15,
@@ -164,7 +165,12 @@ export default function App() {
           </div>
         </header>
         <main className="max-w-6xl mx-auto px-4 sm:px-6 py-8 sm:py-10">
-          <DatabaseGuideView health={health} checking={checkingHealth} onRecheck={checkHealth} />
+          <DatabaseGuideView
+            health={health}
+            checking={checkingHealth}
+            onRecheck={checkHealth}
+            onMigrated={(updated) => setHealth(updated)}
+          />
         </main>
       </div>
     );

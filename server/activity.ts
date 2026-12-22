@@ -12,7 +12,7 @@ export async function logActivity(params: {
   try {
     await query(
       `
-      INSERT INTO activity_logs (user_id, action, entity_type, entity_id, description, metadata, ip_address)
+      INSERT INTO simpak.activity_logs (user_id, action, entity_type, entity_id, description, metadata, ip_address)
       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7);
       `,
       [
